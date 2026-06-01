@@ -1,0 +1,18 @@
+{
+    "device-mode": "cpu",
+    "models-dir": "/Users/lin/Desktop/Py/RAG/models/magic-pdf",
+    "layoutreader-model-dir": "/Users/lin/Desktop/Py/RAG/models/magic-pdf/layoutreader",
+    "layout-config": {
+        "model": "doclayout_yolo"
+    },
+    "table-config": {
+        "model": "struct_eqtable",
+        "enable": true,
+        "max_time": 400
+    },
+    "formula-config": {
+        "mfd_model": "yolo_v8_mfd",
+        "mfr_model": "unimernet_small",
+        "enable": false
+    }
+}

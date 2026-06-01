@@ -1,0 +1,52 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# 虚拟环境（最重要，体积巨大必忽略）
+venv/
+.venv/
+env/
+ENV/
+
+# 编辑器配置
+.idea/
+.vscode/
+*.iml
+*.iws
+*.sublime-project
+.DS_Store
+Thumbs.db
+
+# 大文件 数据集/模型权重/压缩包
+*.zip
+*.rar
+*.7z
+*.tar
+*.gz
+*.pth
+*.onnx
+*.bin
+*.ckpt
+*.h5
+
+# 日志、临时文件
+*.log
+*.tmp
+*.bak
