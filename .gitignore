@@ -45,6 +45,8 @@ Thumbs.db
 *.bin
 *.ckpt
 *.h5
+models/
+nltk_data/
 
 # 日志、临时文件
 *.log

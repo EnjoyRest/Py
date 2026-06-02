@@ -1,12 +1,12 @@
 {
     "device-mode": "cpu",
-    "models-dir": "/Users/lin/Desktop/Py/RAG/models/magic-pdf",
-    "layoutreader-model-dir": "/Users/lin/Desktop/Py/RAG/models/magic-pdf/layoutreader",
+    "models-dir": "/Users/lin/Py/RAG/models/magic-pdf",
+    "layoutreader-model-dir": "/Users/lin/Py/RAG/models/magic-pdf/layoutreader",
     "layout-config": {
         "model": "doclayout_yolo"
     },
     "table-config": {
-        "model": "struct_eqtable",
+        "model": "rapid_table",
         "enable": true,
         "max_time": 400
     },
