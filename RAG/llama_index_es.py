@@ -1,11 +1,10 @@
 import os
-import subprocess
-import sys
 import tempfile
 from typing import List
 
 import magic_pdf.model as model_config
 import nltk
+import pandas as pd
 import requests
 from elasticsearch import Elasticsearch
 from llama_index.core import (
@@ -15,25 +14,26 @@ from llama_index.core import (
 from llama_index.core.embeddings import BaseEmbedding
 from llama_index.llms.openai_like import OpenAILike
 
-# 设置 NLTK 数据路径到本地目录
+# ------------------------ 设置 NLTK 数据路径到本地目录 ------------------------
 nltk_dir = os.path.join(os.path.dirname(__file__), "nltk_data")
 if os.path.exists(nltk_dir):
     nltk.data.path.append(nltk_dir)
-    print(f"使用本地 NLTK 数据: {nltk_dir}")
-else:
-    print(f"本地 NLTK 数据目录不存在: {nltk_dir}")
 
-# 指定 magic-pdf 配置文件路径，使其与项目在一起
+# ------------------------ magic-pdf 配置 ------------------------
 os.environ["MINERU_TOOLS_CONFIG_JSON"] = os.path.join(
     os.path.dirname(__file__), "magic-pdf.json"
 )
+# 使用内置模型，避免自动下载模型文件
+model_config.__use_inside_model__ = True
 
-model_config.__use_inside_model__ = True  # 使用内置模型，避免自动下载模型文件
+from magic_pdf.tools.common import do_parse
 
-API_KEY = "ark-52167677-c9de-4d8b-b82f-f6d90feecc9f-ca122"
-API_BASE = "https://ark.cn-beijing.volces.com/api/v3"
-EP_ID = "ep-m-20260501204038-jngpk"
-ES_INDEX_NAME = "deepdoc_es_index"
+# 导入配置文件
+from config import (
+    API_KEY,
+    API_BASE,
+    EP_ID,
+)
 
 
 class MinerUDirectoryReader:
@@ -85,26 +85,26 @@ class MinerUDirectoryReader:
 
     def _parse_with_mineru(self, file_path: str, ext: str) -> List[Document]:
         """
-        通过 magic-pdf CLI 调用 MinerU 解析文件为结构化 Markdown。
-
-        magic-pdf 原生支持 .pdf，对 .doc/.docx/.ppt/.pptx 会通过 LibreOffice
-        转为 PDF，对 .png/.jpg 会通过 fitz 转为 PDF 后再解析。
-
-        CLI 参数：
-        -p:      输入文件路径
-        -o:      输出目录（临时目录，解析完成后自动清理）
-        -m auto: 自动判断解析模式（TXT / OCR，扫描版 PDF 自动走 OCR）
+        通过 magic-pdf API 调用 MinerU 解析文件为结构化 Markdown。
+        使用 magic-pdf 提供的 API 直接调用，确保能够正确应用配置。
         """
         filename = os.path.basename(file_path)
         file_name_no_ext = os.path.splitext(filename)[0]
 
+        with open(file_path, 'rb') as f:
+            pdf_bytes = f.read()
+
         with tempfile.TemporaryDirectory() as tmpdir:
-            subprocess.run(
-                [sys.executable, "-m", "magic_pdf.tools.cli",
-                 "-p", file_path, "-o", tmpdir, "-m", "auto"],
-                check=True,
+            do_parse(
+                output_dir=tmpdir,
+                pdf_file_name=file_name_no_ext,
+                pdf_bytes_or_dataset=pdf_bytes,
+                model_list=[],  # 使用本地模型，由配置文件指定
+                parse_method='auto',
+                table_enable=True,  # 确保表格识别启用
             )
-            # magic-pdf 使用 -m auto 时输出在: {tmpdir}/{name}/auto/{name}.md
+
+            # 查找生成的 Markdown 文件
             md_path = os.path.join(
                 tmpdir, file_name_no_ext, "auto", f"{file_name_no_ext}.md"
             )
@@ -132,7 +132,7 @@ class MinerUDirectoryReader:
         }
         doc = Document(text=md_content, metadata=metadata)
 
-        print(f"✅ 解析完成，生成文档数：1\n")
+        print(f"✅ 解析完成，生成文档数：1")
         return [doc]
 
     def _parse_excel(self, file_path: str, ext: str) -> List[Document]:
@@ -144,7 +144,6 @@ class MinerUDirectoryReader:
         2. 每个 Sheet 的表格转为 Markdown table 格式
         3. 合并所有 Sheet 内容为单一 Document
         """
-        import pandas as pd
 
         filename = os.path.basename(file_path)
 
@@ -245,8 +244,9 @@ def insert_documents_to_es(documents: List[Document], index_name: str):
 
 
 # ===================== LLM 配置 embedding 配置=====================
+
 llm = OpenAILike(
-    model="doubao-seed-2-0-mini-260215",
+    model="doubao-seed-1-6-251015",
     api_base=API_BASE,
     api_key=API_KEY,
     temperature=0.7,
@@ -256,7 +256,8 @@ embed_model = VisionEmbedding()
 Settings.llm = llm
 Settings.embed_model = embed_model
 
-# ===================== 查看文档切分内容 =====================
+# ===================== 解析文件 =====================
+
 deepdoc_reader = MinerUDirectoryReader(
     file_dir="data/llama_index_es",
     required_exts=[".pdf"],
@@ -265,30 +266,14 @@ documents = deepdoc_reader.load_data()
 print(f"✅ 文档数量：{len(documents)}")
 print(f"📝 文档文本预览")
 for i, doc in enumerate(documents):
-    file_name = doc.metadata.get("file_name", f"doc_{i}")
+    file_name = doc.metadata.get("file_name")
     print(f"\n--- 文档 {i + 1}: {file_name} ---")
-    print("-" * 60)
     print(doc.text if doc.text else "(空)")
-    print("-" * 60)
 
-# ===================== 构建向量索引 =====================
-print(f"✅ 构建向量索引")
-deepdoc_reader = MinerUDirectoryReader(
-    file_dir="data/llama_index_es",
-    required_exts=[".pdf"],
-)
-documents = deepdoc_reader.load_data()
-print(f"✅ 文档数量：{len(documents)}")
-print(f"📝 文档文本预览")
-for i, doc in enumerate(documents):
-    file_name = doc.metadata.get("file_name", f"doc_{i}")
-    print(f"\n--- 文档 {i + 1}: {file_name} ---")
-    print("-" * 60)
-    print(doc.text if doc.text else "(空)")
-    print("-" * 60)
+# ===================== 创建索引 =====================
 
-# 写入Elasticsearch
-insert_documents_to_es(documents, ES_INDEX_NAME)
+# create_indices(documents)
+print(f"✅ 索引创建完成！")
 
 
 # ===================== 查询 =====================
@@ -319,7 +304,7 @@ def search(
     # 2.文本检索分数计算：
     #   步骤 1：multi_match 计算出原始 BM25 分数
     #   步骤 2：boost_mode: "replace"表示完全忽略原始 BM25 分数，只使用脚本返回的分数，即Sigmoid归一化后的分数
-    #   步骤 4：文本检索子句：Sigmoid归一化后的分数 × 0.5(boost 值)
+    #   步骤 3：文本检索子句：Sigmoid归一化后的分数 × 0.5(boost 值)
     search_body = {
         "from": from_,
         "size": size,

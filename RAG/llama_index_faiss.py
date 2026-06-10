@@ -130,16 +130,16 @@ if not os.path.exists(PERSIST_DIR):
     vector_store = FaissVectorStore(
         faiss_index=faiss_index
     )
-    storage_context = StorageContext.from_defaults(
+    storage = StorageContext.from_defaults(
         vector_store=vector_store
     )
-    index = VectorStoreIndex(
+    vector_index = VectorStoreIndex(
         nodes,
-        storage_context=storage_context,
+        storage_context=storage,
     )
     print(f"✅首次创建索引")
 
-    index.storage_context.persist(persist_dir=PERSIST_DIR)
+    vector_index.storage_context.persist(persist_dir=PERSIST_DIR)
     print(f"✅索引持久化到：{PERSIST_DIR}")
 else:
     # 后续运行：直接从磁盘加载索引
@@ -150,21 +150,21 @@ else:
     #    ↓
     # 创建 FaissVectorStore 包装FAISS 原生索引
     vector_store = FaissVectorStore.from_persist_dir(PERSIST_DIR)
-    storage_context = StorageContext.from_defaults(
+    storage = StorageContext.from_defaults(
         vector_store=vector_store,
         persist_dir=PERSIST_DIR
     )
-    index = load_index_from_storage(storage_context)
+    vector_index = load_index_from_storage(storage)
     print("✅从本地加载索引")
 
 # ===================== 统计向量数据库 =====================
-all_node_ids = len(index.index_struct.nodes_dict)
+all_node_ids = len(vector_index.index_struct.nodes_dict)
 print(f"📊 向量库节点总数 = {all_node_ids}")
 
 # ===================== 查询 =====================
 # 1.创建向量检索器
 retriever = VectorIndexRetriever(
-    index=index,
+    index=vector_index,
     similarity_top_k=3  # 召回top-5最相关的块
 )
 # 2.创建查询引擎
