@@ -76,8 +76,10 @@ from llama_index.core.indices.document_summary import DocumentSummaryIndex
 from llama_index.core.node_parser import HierarchicalNodeParser
 from llama_index.core.query_engine import RetrieverQueryEngine
 from llama_index.core.retrievers import AutoMergingRetriever
+from llama_index.core.retrievers import QueryFusionRetriever
 from llama_index.core.retrievers import VectorIndexRetriever
 from llama_index.core.vector_stores.types import MetadataFilters, ExactMatchFilter
+from llama_index.retrievers.bm25 import BM25Retriever
 from llama_index.vector_stores.elasticsearch import ElasticsearchStore
 
 # 导入配置文件
@@ -90,6 +92,76 @@ from config import (
     SUMMARY_SIMILARITY_TOP_K,
     NODE_SIMILARITY_TOP_K
 )
+
+# ==================== 自定义 Mapping 配置 ====================
+VECTOR_FIELD_NAME = "content_1536_vec"
+TEXT_FIELD_NAME = "content_kwd"
+
+
+# ==================== 继承 VectorIndexRetriever 的混合检索器 ====================
+class FusionVectorIndexRetriever(VectorIndexRetriever):
+    """
+    继承自 VectorIndexRetriever 的混合检索器
+    
+    目的：将 QueryFusionRetriever 的功能集成到 VectorIndexRetriever 接口中，
+         使 AutoMergingRetriever 可以直接使用混合检索能力
+    
+    特性：
+        - 继承 VectorIndexRetriever，满足类型要求
+        - 内部使用 QueryFusionRetriever 执行混合检索
+        - 保持 VectorIndexRetriever 的所有接口兼容性
+    """
+
+    def __init__(
+            self,
+            index,
+            fusion_retriever,
+            similarity_top_k: int = 5,
+            **kwargs
+    ):
+        """
+        初始化混合检索器
+        
+        参数：
+            index: VectorStoreIndex 对象（父类要求）
+            fusion_retriever: QueryFusionRetriever 对象（实际执行检索）
+            similarity_top_k: 返回结果数量
+            **kwargs: 其他父类参数
+        """
+        # 调用父类初始化
+        super().__init__(
+            index=index,
+            similarity_top_k=similarity_top_k,
+            **kwargs
+        )
+        # 保存融合检索器
+        self._fusion_retriever = fusion_retriever
+
+    def retrieve(self, query_bundle):
+        """
+        执行检索（同步）
+        
+        参数：
+            query_bundle: 查询对象
+            
+        返回：
+            检索结果列表（NodeWithScore 对象）
+        """
+        # 使用融合检索器执行检索
+        return self._fusion_retriever.retrieve(query_bundle)
+
+    async def aretrieve(self, query_bundle):
+        """
+        执行检索（异步）
+        
+        参数：
+            query_bundle: 查询对象
+            
+        返回：
+            检索结果列表（NodeWithScore 对象）
+        """
+        # 使用融合检索器执行异步检索
+        return await self._fusion_retriever.aretrieve(query_bundle)
 
 
 def load_indices():
@@ -111,6 +183,8 @@ def load_indices():
     summary_store = ElasticsearchStore(
         es_client=es_client,
         index_name=ES_SUMMARY_INDEX,
+        embedding_field=VECTOR_FIELD_NAME,
+        text_field=TEXT_FIELD_NAME,
     )
     summary_storage = StorageContext.from_defaults(vector_store=summary_store)
     summary_index = DocumentSummaryIndex(storage_context=summary_storage)
@@ -120,6 +194,8 @@ def load_indices():
     node_store = ElasticsearchStore(
         es_client=es_client,
         index_name=ES_NODE_INDEX,
+        embedding_field=VECTOR_FIELD_NAME,
+        text_field=TEXT_FIELD_NAME,
     )
     node_storage = StorageContext.from_defaults(vector_store=node_store)
     vector_index = VectorStoreIndex(storage_context=node_storage)
@@ -195,16 +271,33 @@ def create_two_stage_query_engine():
                 print(f"   {i + 1}. {file_name} (相关度：{node.score:.4f})")
             print(f"✅ 找到 {len(file_names)} 个相关文档：{file_names}")
 
-            # ------------------------ 阶段2：在相关文档的节点中使用层级分块检索 ------------------------
+            # ------------------------ 阶段2：在相关文档的节点中使用混合检索 ------------------------
             print("-" * 80)
-            print("【阶段2】在相关文档的节点中检索")
+            print("【阶段2】在相关文档的节点中检索（混合检索：向量 + 全文）")
 
             if not file_names:
                 # 如果没有找到相关文档，就检索所有节点
                 print(" ⚠️ 没有找到相关文档，检索所有节点")
-                # 创建基础检索器
-                base_retriever = VectorIndexRetriever(
+                # 创建向量检索器
+                vector_retriever = VectorIndexRetriever(
                     index=self.vector_index,
+                    similarity_top_k=NODE_SIMILARITY_TOP_K,
+                )
+                # 创建 BM25 全文检索器（使用 content_ltks 字段）
+                bm25_retriever = BM25Retriever.from_defaults(
+                    index=self.vector_index,
+                    similarity_top_k=NODE_SIMILARITY_TOP_K,
+                )
+                # 创建混合检索器（向量检索 + 全文检索）
+                fusion_retriever = QueryFusionRetriever(
+                    retrievers=[bm25_retriever, vector_retriever],
+                    retriever_weights=[0.3, 0.7],  # [BM25权重, 向量权重]
+                    num_queries=1,  # 使用原始查询（不生成变体）
+                )
+                # 使用继承自 VectorIndexRetriever 的混合检索器
+                base_retriever = FusionVectorIndexRetriever(
+                    index=self.vector_index,
+                    fusion_retriever=fusion_retriever,
                     similarity_top_k=NODE_SIMILARITY_TOP_K,
                 )
             else:
@@ -219,11 +312,28 @@ def create_two_stage_query_engine():
                     ],
                     condition="or",
                 )
-                # 创建基础检索器
-                base_retriever = VectorIndexRetriever(
+                # 创建向量检索器
+                vector_retriever = VectorIndexRetriever(
                     index=self.vector_index,
                     similarity_top_k=NODE_SIMILARITY_TOP_K,
                     filters=filters,
+                )
+                # 创建 BM25 全文检索器（使用 content_ltks 字段）
+                bm25_retriever = BM25Retriever.from_defaults(
+                    index=self.vector_index,
+                    similarity_top_k=NODE_SIMILARITY_TOP_K,
+                )
+                # 创建混合检索器（向量检索 + 全文检索）
+                fusion_retriever = QueryFusionRetriever(
+                    retrievers=[bm25_retriever, vector_retriever],
+                    retriever_weights=[0.3, 0.7],  # [BM25权重, 向量权重]
+                    num_queries=1,  # 使用原始查询（不生成变体）
+                )
+                # 使用继承自 VectorIndexRetriever 的混合检索器
+                base_retriever = FusionVectorIndexRetriever(
+                    index=self.vector_index,
+                    fusion_retriever=fusion_retriever,
+                    similarity_top_k=NODE_SIMILARITY_TOP_K,
                 )
 
             # ------------------------ 阶段3 AutoMergingRetriever 自动合并节点 ------------------------
@@ -231,7 +341,7 @@ def create_two_stage_query_engine():
             print("【阶段3】AutoMergingRetriever 自动合并节点")
 
             auto_merging_retriever = AutoMergingRetriever(
-                base_retriever,
+                base_retriever,  # ✅ 使用代理包装后的混合检索器
                 self.node_storage,
                 verbose=True,  # 开启详细输出，方便调试
             )

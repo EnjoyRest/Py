@@ -49,10 +49,12 @@
 ================================================================================
 """
 
+import hashlib
 import os
 from typing import ClassVar
 from typing import List
 
+import jieba
 import magic_pdf.model as model_config
 import nltk
 from elasticsearch import Elasticsearch
@@ -81,6 +83,47 @@ from llama_index_es import (
     VisionEmbedding
 )
 
+# ==================== 自定义 Mapping 配置 ====================
+VECTOR_FIELD_NAME = "content_1536_vec"
+TEXT_FIELD_NAME = "content_kwd"
+
+
+def create_custom_index_mapping(es_client, index_name):
+    """创建符合自定义 Mapping 的索引，包含所有自定义字段"""
+    mapping = {
+        "settings": {
+            "index": {
+                "number_of_shards": 1,
+                "number_of_replicas": 2
+            }
+        },
+        "mappings": {
+            "dynamic_templates": [
+                {"int": {"match": "*_int", "mapping": {"type": "integer"}}},
+                {"long": {"match": "*_long", "mapping": {"type": "long"}}},
+                {"tks": {"match": "*_tks", "mapping": {"type": "text", "analyzer": "whitespace"}}},
+                {"ltks": {"match": "*_ltks", "mapping": {"type": "text", "analyzer": "whitespace"}}},
+                {"kwd": {"match_pattern": "regex", "match": "^(.*_(kwd|id)|uid)$", "mapping": {"type": "keyword", "similarity": "boolean"}}},
+                {"dt": {"match_pattern": "regex", "match": "^.*(_time|_at)$", "mapping": {"type": "date", "format": "yyyy-MM-dd HH:mm:ss||yyyy-MM-dd||yyyy-MM-dd_HH:mm:ss"}}},
+                {"dense_vector_1536": {"match": "*_1536_vec", "mapping": {"type": "dense_vector", "similarity": "cosine", "dims": 1536}}}
+            ],
+            "properties": {
+                "file_name": {"type": "keyword"},
+                "file_path": {"type": "keyword"},
+                "file_type": {"type": "keyword"},
+                "level_int": {"type": "integer"},
+                "parent_node_id": {"type": "keyword"}
+            }
+        }
+    }
+    
+    if not es_client.indices.exists(index=index_name):
+        es_client.indices.create(index=index_name, body=mapping)
+        print(f"✅ 索引 {index_name} 已创建（自定义 Mapping）")
+    else:
+        print(f"ℹ️ 索引 {index_name} 已存在")
+
+
 # ------------------------ 设置 NLTK 数据路径到本地目录 ------------------------
 nltk_dir = os.path.join(os.path.dirname(__file__), "nltk_data")
 if os.path.exists(nltk_dir):
@@ -92,6 +135,97 @@ os.environ["MINERU_TOOLS_CONFIG_JSON"] = os.path.join(
 )
 # 使用内置模型，避免自动下载模型文件
 model_config.__use_inside_model__ = True
+
+
+# ==================== 自定义字段处理工具函数 ====================
+def generate_chunk_id(content: str, file_name: str) -> str:
+    """生成chunk级别的唯一标识"""
+    content_hash = hashlib.md5((content + file_name).encode('utf-8')).hexdigest()
+    return content_hash
+
+
+def generate_doc_id(file_name: str) -> str:
+    """生成文档级别的唯一标识"""
+    file_hash = hashlib.md5(file_name.encode('utf-8')).hexdigest()
+    return file_hash
+
+
+def tokenize_text(text: str, mode: str = "normal") -> List[str]:
+    """
+    中文分词
+    mode: "normal" 标准分词, "fine" 细粒度分词
+    """
+    if mode == "fine":
+        jieba.enable_paddle()
+        tokens = list(jieba.cut(text, use_paddle=True))
+    else:
+        tokens = list(jieba.cut(text))
+    
+    # 过滤空白字符
+    tokens = [t.strip() for t in tokens if t.strip()]
+    return tokens
+
+
+def process_node_fields(node, embed_model):
+    """处理节点的自定义字段"""
+    from llama_index.core.schema import NodeRelationship
+    
+    file_name = node.metadata.get("file_name", "")
+    content = node.text or ""
+    
+    # 1. 文档标识字段
+    chunk_id = generate_chunk_id(content, file_name)
+    doc_id = generate_doc_id(file_name)
+    
+    # 2. 标题相关字段
+    title_kwd = file_name
+    
+    # 去除文件扩展名
+    name_without_ext = os.path.splitext(file_name)[0] if file_name else ""
+    title_tks = tokenize_text(name_without_ext, mode="normal")
+    title_sm_tks = tokenize_text(name_without_ext, mode="fine")
+    
+    # 3. 内容分词字段
+    content_kwd = content
+    content_ltks = tokenize_text(content, mode="normal")
+    content_sm_ltks = tokenize_text(content, mode="fine")
+    
+    # 4. 向量字段
+    content_1536_vec = embed_model._get_text_embedding(content)
+    
+    # 5. 时间戳字段
+    from datetime import datetime
+    create_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
+    # 6. 层级关系字段（用于 AutoMergingRetriever）
+    # 判断节点层级：有 CHILD 关系的是父节点(0)，否则是子节点(1)
+    is_parent = NodeRelationship.CHILD in node.relationships
+    level_int = 0 if is_parent else 1
+    
+    # 获取父节点ID（子节点才有父节点）
+    parent_node_id = ""
+    if NodeRelationship.PARENT in node.relationships:
+        parent_ref = node.relationships.get(NodeRelationship.PARENT)
+        if parent_ref and hasattr(parent_ref, 'node_id'):
+            parent_node_id = parent_ref.node_id
+    
+    # 更新节点元数据
+    node.metadata.update({
+        "chunk_id": chunk_id,
+        "doc_id": doc_id,
+        "title_kwd": title_kwd,
+        "title_tks": " ".join(title_tks),
+        "title_sm_tks": " ".join(title_sm_tks),
+        "content_kwd": content_kwd,
+        "content_ltks": " ".join(content_ltks),
+        "content_sm_ltks": " ".join(content_sm_ltks),
+        "content_1536_vec": content_1536_vec,
+        "create_time": create_time,
+        "level_int": level_int,
+        "parent_node_id": parent_node_id,
+    })
+    
+    return node
 
 
 class ParagraphNodeParser(NodeParser):
@@ -341,33 +475,56 @@ def create_indices(documents: List[Document]):
         print(f"\n--- 文档 {i + 1}: {file_name} ---")
         print(doc.text if doc.text else "(空)")
 
+    # ------------------------ 添加自定义字段 ------------------------
+    print("-" * 80)
+    print("【处理自定义字段】")
+    embed_model = VisionEmbedding()
+    
+    processed_nodes = []
+    for i, node in enumerate(nodes):
+        print(f"  处理节点 {i + 1}/{len(nodes)}...")
+        processed_node = process_node_fields(node, embed_model)
+        processed_nodes.append(processed_node)
+    print("✅ 自定义字段处理完成！")
+
+    # 更新 nodes 为处理后的节点
+    nodes = processed_nodes
+
     es_client = Elasticsearch([ES_HOST], request_timeout=ES_TIMEOUT)
 
+    # ------------------------ 预创建索引（使用自定义 Mapping）------------------------
+    print("-" * 80)
+    print("【预创建索引】应用自定义 Mapping")
+    create_custom_index_mapping(es_client, ES_SUMMARY_INDEX)
+    create_custom_index_mapping(es_client, ES_NODE_INDEX)
+
     # ------------------------ 2. 创建文档摘要索引 ------------------------
-    # summary_store = ElasticsearchStore(
-    #     es_client=es_client,
-    #     index_name=ES_SUMMARY_INDEX,
-    # )
-    # summary_storage = StorageContext.from_defaults(vector_store=summary_store)
-    # summary_index = DocumentSummaryIndex.from_documents(
-    #     documents,
-    #     storage_context=summary_storage,
-    #     store_original=False,  # 不存储原始文档节点，避免重复
-    # )
-    insert_documents_to_es(nodes, ES_SUMMARY_INDEX)
+    summary_store = ElasticsearchStore(
+        es_client=es_client,
+        index_name=ES_SUMMARY_INDEX,
+        embedding_field=VECTOR_FIELD_NAME,
+        text_field=TEXT_FIELD_NAME,
+    )
+    summary_storage = StorageContext.from_defaults(vector_store=summary_store)
+    summary_index = DocumentSummaryIndex.from_documents(
+        documents,
+        storage_context=summary_storage,
+        store_original=False,  # 不存储原始文档节点，避免重复
+    )
     print("✅ 文档摘要索引创建完成！")
 
     # ------------------------ 3. 创建节点向量索引 ------------------------
-    # node_store = ElasticsearchStore(
-    #     es_client=es_client,
-    #     index_name=ES_NODE_INDEX,
-    # )
-    # node_storage = StorageContext.from_defaults(vector_store=node_store)
-    # vector_index = VectorStoreIndex(
-    #     nodes,
-    #     storage_context=node_storage,
-    # )
-    insert_documents_to_es(nodes, ES_NODE_INDEX)
+    node_store = ElasticsearchStore(
+        es_client=es_client,
+        index_name=ES_NODE_INDEX,
+        embedding_field=VECTOR_FIELD_NAME,
+        text_field=TEXT_FIELD_NAME,
+    )
+    node_storage = StorageContext.from_defaults(vector_store=node_store)
+    vector_index = VectorStoreIndex(
+        nodes,
+        storage_context=node_storage,
+    )
     print("✅ 节点向量索引创建完成！")
 
     # ------------------------ 5. 完成总结 ------------------------
